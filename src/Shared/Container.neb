@@ -1,4 +1,4 @@
-import { getCallingPackage } from "./PackageScope"
+import { getCaller } from "./PackageScope"
 
 local LOG_PREFIX = "[nanos-di] "
 local OPTIONAL_SUFFIX = "?"
@@ -7,14 +7,18 @@ local NO_INJECTIONS: { [string]: string } = {}
 class ServiceEntry
   name: string
   origin: string?
+  file: string?
+  round: number
   serviceClass: any = nil
   instance: any = nil
   retiredInstance: any = nil
   lifecycle: string = "pending"
 
-  constructor(name: string, origin: string?)
+  constructor(name: string, origin: string?, file: string?, round: number)
     self.name = name
     self.origin = origin
+    self.file = file
+    self.round = round
   end
 end
 
@@ -28,6 +32,7 @@ local mut startOrder: ServiceEntry[] = {}
 local mut packagesLoaded = false
 local mut resolved = false
 local mut refreshScheduled = false
+local mut round = 0
 
 export local unresolved: any = nil
 
@@ -66,6 +71,10 @@ local function collectInjections(serviceClass: any): { [string]: string }
   return collected
 end
 
+local function withoutModule(typeName: string): string
+  return string.match(typeName, "::([^:]+)$") ?? typeName
+end
+
 local function collectInterfaces(serviceClass: any): string[]
   local seen: { [string]: boolean } = {}
   local mut current: any = serviceClass
@@ -73,7 +82,7 @@ local function collectInterfaces(serviceClass: any): string[]
     local declared: any = rawget(current, "__interfaces")
     if type(declared) == "table" then
       for interfaceName, _ in pairs(declared) do
-        seen[interfaceName] = true
+        seen[withoutModule(interfaceName)] = true
       end
     end
 
@@ -107,21 +116,49 @@ local function bind(bindingName: string, entry: ServiceEntry): void
   table.insert(bound, entry)
 end
 
+local function unbind(entry: ServiceEntry): void
+  for bindingName, bound in pairs(bindings) do
+    for index = #bound, 1, -1 do
+      if bound[index] == entry then
+        table.remove(bound, index)
+      end
+    end
+
+    if #bound == 0 then
+      bindings[bindingName] = nil
+    end
+  end
+end
+
 local function describeOrigin(origin: string?): string
   return origin ~= nil and "package '" .. origin .. "'" or "this package"
 end
 
-local function claimEntry(name: string, origin: string?): ServiceEntry
+local function canReplace(existing: ServiceEntry, origin: string?, file: string?, isValue: boolean): boolean
+  if not packagesLoaded or existing.origin ~= origin then
+    return false
+  end
+
+  local wasValue = existing.lifecycle == "provided"
+  if isValue or wasValue then
+    return isValue and wasValue
+  end
+
+  return existing.file == file and existing.round ~= round
+end
+
+local function claimEntry(name: string, isValue: boolean): ServiceEntry
+  local origin, file = getCaller()
   local existing = entriesByName[name]
   if existing == nil then
-    local created = new ServiceEntry(name, origin)
+    local created = new ServiceEntry(name, origin, file, round)
     entriesByName[name] = created
     table.insert(entries, created)
     bind(name, created)
     return created
   end
 
-  if not packagesLoaded or existing.origin ~= origin then
+  if not canReplace(existing, origin, file, isValue) then
     error(LOG_PREFIX .. "the service '" .. name .. "' is registered twice, by " .. describeOrigin(existing.origin) .. " and " .. describeOrigin(origin) .. ". Give one of them another name with @Service(name = \"...\")", 0)
   end
 
@@ -129,8 +166,11 @@ local function claimEntry(name: string, origin: string?): ServiceEntry
     existing.retiredInstance = existing.instance
   end
 
+  unbind(existing)
+  bind(name, existing)
   existing.instance = nil
   existing.lifecycle = "pending"
+  existing.round = round
   return existing
 end
 
@@ -253,12 +293,15 @@ end
 
 local function flushReadyCallbacks(): void
   while #readyCallbacks > 0 do
-    local callback = table.remove(readyCallbacks, 1)
-    callback()
+    local ok, failure = pcall(table.remove(readyCallbacks, 1))
+    if not ok then
+      Console.Error("%s", LOG_PREFIX .. "an onReady callback failed: " .. tostring(failure))
+    end
   end
 end
 
 local function resolveAll(): void
+  round = round + 1
   local problems = findProblems()
   if #problems > 0 then
     error(LOG_PREFIX .. "the services cannot be resolved:\n  " .. table.concat(problems, "\n  "), 0)
@@ -284,13 +327,33 @@ local function scheduleRefresh(): void
   end, 0)
 end
 
-local function stopServices(): void
+local function stopServices(shouldStop: (ServiceEntry) -> boolean): void
   for index = #startOrder, 1, -1 do
     local entry = startOrder[index]
-    if entry.lifecycle == "running" then
+    if entry.lifecycle == "running" and shouldStop(entry) then
       runHook(entry.name, entry.instance, "OnStop")
       entry.lifecycle = "stopped"
     end
+  end
+end
+
+export function removeServicesOf(packageName: string): void
+  stopServices(function(entry: ServiceEntry): boolean
+    return entry.origin == packageName
+  end)
+  local mut removed = false
+  for index = #entries, 1, -1 do
+    local entry = entries[index]
+    if entry.origin == packageName then
+      table.remove(entries, index)
+      entriesByName[entry.name] = nil
+      unbind(entry)
+      removed = true
+    end
+  end
+
+  if removed then
+    scheduleRefresh()
   end
 end
 
@@ -301,7 +364,7 @@ export function register(name: string, serviceClass: any, injections: { [string]
     return serviceClass
   end
 
-  local entry = claimEntry(name, getCallingPackage())
+  local entry = claimEntry(name, false)
   entry.serviceClass = serviceClass
   for _, interfaceName in ipairs(collectInterfaces(serviceClass)) do
     bind(interfaceName, entry)
@@ -323,7 +386,7 @@ export function service(name: string, injections: { [string]: string }?): any
 end
 
 export function provide(name: string, instance: any): any
-  local entry = claimEntry(name, getCallingPackage())
+  local entry = claimEntry(name, true)
   entry.serviceClass = nil
   entry.instance = instance
   entry.lifecycle = "provided"
@@ -346,12 +409,16 @@ export function get(target: any): any
     error(LOG_PREFIX .. tostring(problem), 2)
   end
 
+  if provider.instance == nil and provider.lifecycle == "pending" then
+    error(LOG_PREFIX .. "the service '" .. provider.name .. "' was registered after startup and is not created until the next tick, use NanosDI.onReady or a service's OnStart", 2)
+  end
+
   return provider.instance
 end
 
 export function onReady(callback: () -> void): void
   table.insert(readyCallbacks, callback)
-  if resolved then
+  if resolved and not refreshScheduled then
     flushReadyCallbacks()
   end
 end
@@ -365,4 +432,8 @@ Package.Subscribe("Load", function(): void
   resolveAll()
 end)
 
-Package.Subscribe("Unload", stopServices)
+Package.Subscribe("Unload", function(): void
+  stopServices(function(_: ServiceEntry): boolean
+    return true
+  end)
+end)

@@ -1,0 +1,3 @@
+import { removeServicesOf } from "../Shared/Container"
+
+Client.Subscribe("PackageUnload", removeServicesOf)

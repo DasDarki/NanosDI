@@ -32,7 +32,7 @@ end
 
 ## Installation
 
-1. Build with `nebra build` and copy `out` to `Packages/nanos-di` of your server.
+1. Build with `nebra build` (Nebra 0.6.0 or newer) and copy `out` to `Packages/nanos-di` of your server.
 2. Add `"nanos-di"` to `packages_requirements` in your `Package.toml`.
 3. For a Nebra package, also add the dependency for the types and annotations.
 
@@ -45,7 +45,8 @@ Services only register while the packages load. When all packages are loaded, th
 3. Assigns every `@Inject` field.
 4. Calls `OnStart`, dependencies first.
 
-Because creating and injecting are separate steps, services can depend on each other in a cycle. On unload, `OnStop` runs in reverse order.
+Because creating and injecting are separate steps, services can depend on each other in a cycle. When a package unloads, `OnStop` of its
+services runs in reverse order.
 A service whose `OnStart` fails is logged, gets no `OnStop`, and does not stop the others.
 
 ## Rules
@@ -66,6 +67,9 @@ import "./services/PlayerService"
 
 **Services are found by name.** The name is the class name, so it has to be unique across all packages. Set another one with
 `@Service(name = "...")`. If you renamed an import with `as`, use `@Inject(name = "...")`.
+
+**Destroy what a service spawns.** nanos world does not count entities spawned in `OnStart` to your package, so it does not remove them when
+the package unloads. Destroy them in `OnStop`.
 
 ## Injection
 
@@ -88,14 +92,25 @@ In Lua, a name ending in `?` is optional: `NanosDI.service("Foo", { cache = "Cac
 | `NanosDI.service(name, injections)` | Lua: creates and registers a service class. |
 | `NanosDI.register(name, class, injections, isAbstract)` | Registers an existing class with a `new` function. |
 | `NanosDI.provide(name, value)` | Makes an existing value injectable, such as an `EntityManager`. |
-| `NanosDI.get(classOrName)` | Returns a service, for code that is not a service. Only after services are resolved. |
-| `NanosDI.onReady(callback)` | Runs the callback once services are started, or right away if they already are. |
+| `NanosDI.get(classOrName)` | Returns a service, for code that is not a service. Raises an error while it is not created yet. |
+| `NanosDI.onReady(callback)` | Runs the callback once services are started, or right away if they already are. An error in it is logged. |
 | `NanosDI.isReady()` | Returns whether the services are resolved. |
 
 Top-level code of a file runs while packages load, before anything is resolved. Put code that needs services into `OnStart` or `onReady`.
 
 ## Reloading
 
-Registering after startup, for example through `package reload`, resolves again on the next tick. A reloaded service is stopped and replaced,
-and every service injecting it receives the new instance. Other running services are not restarted. Reloading `nanos-di` itself needs
-`package reload all`, since it holds the registrations.
+When a package unloads, its services get `OnStop` and are removed. After a `package reload` they register again, are created on the next tick,
+and every service injecting them receives the new instance. Services of other packages keep running and are not restarted.
+
+If a package is unloaded for good, optional injections of its services become `nil`. A service that needs one keeps the old instance, and the
+problem is logged until the dependency is back. No other service registered in the meantime is started until then.
+
+A service registered again by the same file, for example through `Package.ReloadClientFile`, replaces the running one. Any other service with a
+name that is taken is an error. `NanosDI.provide` can replace a value of the same package at any time.
+
+Reloading `nanos-di` itself needs `package reload all`, since it holds the registrations.
+
+## Tests
+
+`tests/run.sh` builds the package and tests the container for the server and the client. It needs Lua 5.4, set `LUA` for another interpreter.

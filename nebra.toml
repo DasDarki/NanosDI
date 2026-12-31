@@ -2,20 +2,23 @@ generate_declarations = false
 annotations = ["annotations"]
 runtime_global = "NanosDI"
 runtime_export = "Package.Export(%name, %value)"
-output = "out/Shared"
+output = "out"
 target = "5.4"
 name = "nanos-di"
-source = "src/Shared"
+source = "src"
 version = "0.1.1"
 
 [assets]
-"Package.toml" = "../Package.toml"
+"Package.toml" = "Package.toml"
 
 [dependencies]
 nanos-world-types = "github:nebra-lang/nanos-world-types"
 
 [sides]
+"src/init.neb" = ["shared"]
 "src/Shared/**" = ["shared"]
+"src/Server/**" = ["server", "shared"]
+"src/Client/**" = ["client", "shared"]
 
 [code]
 index_base = 1

@@ -1,1 +1,3 @@
-import "./init"
+import * as exports from "./Exports"
+
+Package.Export("NanosDI", exports)

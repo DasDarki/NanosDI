@@ -5,22 +5,22 @@ if type(packageApi) == "table" and type(packageApi.GetName) == "function" then
   ownPackage = packageApi.GetName()
 end
 
-export function getCallingPackage(): string?
+export function getCaller(): (string?, string?)
   if ownPackage == nil or debugApi == nil then
-    return nil
+    return nil, nil
   end
 
   local level = 2
   while true do
     local info = debugApi.getinfo(level, "S")
     if info == nil then
-      return nil
+      return nil, nil
     end
 
     local source = string.gsub(tostring(info.source), "^@", "")
     local name = string.match(source, "^([%w%-_%.]+)[/\\]")
     if name ~= nil and name ~= ownPackage then
-      return name
+      return name, source
     end
 
     level = level + 1
